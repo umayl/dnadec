@@ -23,6 +23,25 @@ impl Drop for TempFasta {
     }
 }
 
+struct TempGff {
+    path: PathBuf,
+}
+
+impl TempGff {
+    fn new(name: &str, content: &str) -> Self {
+        let mut path = env::temp_dir();
+        path.push(format!("dnadec_test_{}_{}.gff3", std::process::id(), name));
+        fs::write(&path, content).expect("failed to write temp GFF3");
+        Self { path }
+    }
+}
+
+impl Drop for TempGff {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn run_dnadec(fasta: &TempFasta, extra_args: &[&str]) -> (bool, String, String) {
     let bin = env!("CARGO_BIN_EXE_dnadec");
     let mut cmd = Command::new(bin);
@@ -76,7 +95,7 @@ fn reverse_complement(sequence: &str) -> String {
 const PROM_S70: &str = "TTGACAAAAAAAAAAAAAAAAAATATAAT";
 const PROM_S32: &str = "CTTGAAGGGGGGGGGGGGGGGCCCCAT";
 const RBS_SPACER: &str = "AGGAGGAAAAAAA";
-const TERM_HAIRPIN: &str = "GCGCGCGCGAAAGCGCGCGCTTTTTT";
+const TERM_HAIRPIN: &str = "GCGCGCGCGAAAGCGCGCGCTTTTTTTT";
 const OPERATOR: &str = "GATATATATATC";
 const OTHER_OPERATOR: &str = "CGCGCGCGCGCG";
 
@@ -577,4 +596,67 @@ fn test_15_checked_in_toggle_fixture_matches_all_emitters_in_strict_mode() {
     let (ok_unsupported, _, stderr) = run_dnadec(&fasta, &["--motifs", "not-a-supported-flag"]);
     assert!(!ok_unsupported);
     assert!(stderr.contains("unknown flag '--motifs'"));
+}
+
+#[test]
+fn test_gff3_cds_coordinates_anchor_external_orfs() {
+    let repeat = "ACGTACGACGTAC";
+    let spacer = "AGGAGGAAAAAAA";
+    let promoter = PROM_S70;
+    let sequence = format!("CCCC{}{}{}ATG{}TAA", promoter, repeat, spacer, orf_body(40));
+    let start = 4 + promoter.len() + repeat.len() + spacer.len();
+    let end = start + 3 + 40 * 3 + 3;
+    let fasta = TempFasta::new("gff_external", &sequence);
+    let gff = TempGff::new(
+        "gff_external",
+        &format!(
+            "##gff-version 3\ngff_external\tdnadec\tCDS\t{}\t{}\t.\t+\t0\tID=gene0\n",
+            start + 1,
+            end
+        ),
+    );
+    let (ok, output, stderr) = run_dnadec(
+        &fasta,
+        &["--non-strict", "--gff", gff.path.to_str().unwrap()],
+    );
+    assert!(ok, "stderr: {}", stderr);
+    assert!(
+        output.contains(&format!("@span: {}..{} (+)", start, end)),
+        "{}",
+        output
+    );
+
+    let reverse_sequence = reverse_complement(&sequence);
+    let reverse_start = sequence.len() - end;
+    let reverse_end = sequence.len() - start;
+    let reverse_fasta = TempFasta::new("gff_reverse", &reverse_sequence);
+    let reverse_gff = TempGff::new(
+        "gff_reverse",
+        &format!(
+            "gff_reverse\tdnadec\tCDS\t{}\t{}\t.\t-\t0\tID=gene0\n",
+            reverse_start + 1,
+            reverse_end
+        ),
+    );
+    let (ok_reverse, reverse_output, reverse_stderr) = run_dnadec(
+        &reverse_fasta,
+        &["--non-strict", "--gff", reverse_gff.path.to_str().unwrap()],
+    );
+    assert!(ok_reverse, "stderr: {}", reverse_stderr);
+    assert!(
+        reverse_output.contains(&format!("@span: {}..{} (-)", reverse_start, reverse_end)),
+        "{}",
+        reverse_output
+    );
+
+    let empty_gff = TempGff::new(
+        "gff_no_cds",
+        "##gff-version 3\ngff_external\tdnadec\tgene\t1\t10\t.\t+\t.\tID=not-coding\n",
+    );
+    let (ok_empty, empty_output, empty_stderr) = run_dnadec(
+        &fasta,
+        &["--non-strict", "--gff", empty_gff.path.to_str().unwrap()],
+    );
+    assert!(ok_empty, "stderr: {}", empty_stderr);
+    assert!(!empty_output.contains("emit(gene_"));
 }
