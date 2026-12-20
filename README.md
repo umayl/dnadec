@@ -7,7 +7,21 @@ Look at a raw `.fasta` file and you see an unbroken wall of four letters: `A`, `
 
 The compiler pass-through is a chain of physical and structural sequence gates: promoter evidence opens a transcriptional unit; an initiation signal admits a start codon; an in-frame stop defines a callback; a terminator closes the unit. Later passes consume only evidence that survived earlier gates. `dnadec` is an experimental biophysical static analyzer, not a validated whole-genome annotator.
 
----
+```text
+raw .fasta (A, C, G, T)
+  │
+  ▼  Pass 0: Null Calibration (analytical first-order Markov model, 4×4 transition matrix)
+[ Genome-Specific Background Floors: Promoter q99, RBS q99, Hairpin ΔG q1 ]
+  │
+  ▼  Pass 1: Biophysical Sequence Gates & 5'-UTR Operator Scan (inverted + direct repeats)
+[ Promoter (σ70/σ32) ─► RBS / Coupling ─► ORF (ATG..STOP) ─► Terminator (ΔG + poly-T) ]
+  │
+  ▼  Pass 2: CSR Dependency Slicing & Cycle Quarantine
+[ Shared Motifs ─► Feedback Loops ([LATCH]) ─► Unlinked Annotations (!lock_N) ]
+  │
+  ▼  Code Generation
+[ Lifted IR (--emit ir) | Guarded Rules (default) | Python (--emit python) | Verilog (--emit verilog) ]
+```
 
 # I. Architecture and Primitives
 
@@ -19,7 +33,6 @@ The compiler pass-through is a chain of physical and structural sequence gates: 
 - **Unwrapped Circular Topology (`--circular`):** Circular plasmids and chromosomes are unrolled once (`seq + seq`), keeping all interval overlap math strictly linear across passes and deferring `% orig_len` until final `@span` emission.
 - **CSR Dependency Slicing & Scope Latches:** Pass 1 retains the existing inverted-repeat operator scan and adds direct repeats of `6..=10 bp` with `1..=15 bp` spacers in the `-120..+25 bp` promoter/5'-UTR window. A direct repeat is reported once per maximal exact match (it starts where the match cannot extend left and uses the longest unit up to `10 bp`), not once per length/spacer sub-window, and units that are periodic with period `≤ 3` or more than `80%` one base are skipped as low-complexity tracts. The emitted motif spans both repeat copies and the spacer. Identical adjacent hits compress into multiplicity terms (`*xN`) only when start coordinates are contiguous. Pass 2 emits unresolved candidates as `CANDIDATE_OPERATOR_SITES`, `CANDIDATE_CIS_EDGES`, and `!lock_N(...)` annotations (`regulator=unknown, effect=unknown`); repeat geometry does not assign a regulator or boolean sign.
 - **External ORFs and Library API:** `src/lib.rs` exposes `decompile_fasta(...)`, `OrfSpan`, `IrModule`, `CallbackScope`, `RegulatoryEdge`, and `CandidateOperatorSite`. `None` uses the existing automatic scanner; `Some(&[])` means an authoritative empty set. `--gff <path>` accepts GFF3 `CDS` records only, converting one-based inclusive coordinates once to zero-based half-open spans. FASTA IDs must match CDS sequence IDs.
----
 
 # II. Case Study: Synthetic Toggle Fixture
 
@@ -126,15 +139,12 @@ assign gene_1 = promoter_sigma70 & rbs; // @span: 1048..1750 (+)
 // UNLINKED_OPERATOR_LOCKS: !lock_0(GATATATATATC*x1)
 ```
 
----
-
 # III. Emergent Circuit Logic
 
 - **Implicit Boolean Conjunction (`AND`) with Honest Operator Abstention:** Verified cis-initiation dependencies surviving the sequence gates within the same 5' CSR slice form a conjunction (`AND` / `&`), whereas unlinked operator palindromes (`CANDIDATE_OPERATOR_SITES`, `CANDIDATE_CIS_EDGES`, `UNLINKED_OPERATOR_LOCKS`) are emitted as explicit metadata annotations rather than unverified boolean `NOT` gates.
 - **Spatial Tandem Repeat Compression:** Identical adjacent operator hits within `35 bp` collapse into a single multiplicity term (`GATATATATATC*x3` / `!lock_0(GATATATATATC*x3)`), while separated sites remain distinct entries.
 - **Feedback Cycle Quarantine (`[LATCH]`):** During Pass 2's backward depth-first traversal, an `active_path` recursion stack detects bidirectional feedback cycles (`gene_0 ? gene_1` and `gene_1 ? gene_0`) and isolates them into `scope_0_loops [LATCH]`.
 - **Operon & Coupling Propagation:** Downstream callbacks inside polycistronic transcripts sharing one upstream promoter and one downstream terminator emit clean `if (RBS*x1)` or `if (coupled(gene_0))` guards without requiring internal promoters.
----
 
 # IV. Benchmarks, Scaling, and Usage
 
@@ -164,7 +174,7 @@ Built in pure Rust `std` with zero external dependencies, `dnadec` is evaluated 
 ### Quick Start
 
 ```bash
-git clone https://github.com
+git clone https://github.com/umayl/dnadec.git
 cd dnadec
 cargo build --release
 
@@ -212,8 +222,6 @@ let anchored = decompile_fasta(&fasta, Some(&supplied))?;
 
 The public result is an `IrModule` containing `CallbackScope`s, unknown-sign `RegulatoryEdge`s, `CandidateOperatorSite`s, and calibration thresholds. One FASTA record is accepted per invocation. Unsupported FASTA symbols are errors; IUPAC ambiguity codes are retained as non-canonical boundaries and excluded from transition counts and motif windows. Externally supplied spans must be in bounds, at least `30 bp`, non-overlapping, and use `'+'` or `'-'`. Circular mode and external spans cannot currently be combined.
 
----
-
 # V. Biological Boundaries and Known Limitations
 
 Because `dnadec` relies strictly on 1D sequence-intrinsic rules without external proteome context, clear physical boundaries define its current scope:
@@ -225,14 +233,10 @@ Because `dnadec` relies strictly on 1D sequence-intrinsic rules without external
 - **GFF3 Policy:** Only `CDS` records are used. The CLI currently accepts one FASTA record ID per GFF input and rejects mismatched IDs, malformed coordinates, unsupported strand values, overlapping ORFs, or combining external ORFs with circular mode.
 - **Prokaryotic Scope:** Eukaryotic genomes—characterized by intron splicing, chromatin accessibility, and distal enhancers—fall outside linear prokaryotic coordinate scanning.
 
----
-
 # VI. Conclusion
 
 `dnadec` demonstrates how deterministic 1D sequence intervals can be lifted into a structured CSR/scope intermediate representation and lowered into multi-target circuit code without trained statistical models—while empirically mapping the boundary where 1D sequence physics stops and 3D cellular/proteome context begins.
 
----
-
 # Acknowledgements & Conceptual Independence
 
-The four-pass biophysical decompilation pipeline, transcriptional-unit closure rules, and CSR-to-scope control-flow mapping presented in `dnadec` were conceptualized and engineered independently from first principles in zero-dependency standard-library Rust.
+The multi-pass biophysical decompilation pipeline, transcriptional-unit closure rules, and CSR-to-scope control-flow mapping presented in `dnadec` were conceptualized and engineered independently in zero-dependency standard-library Rust. Standard biophysical primitives and thermodynamic parameters—including the first-order Markov dinucleotide background model, canonical prokaryotic consensus motifs (σ70, σ32, Shine–Dalgarno), and nearest-neighbor Watson–Crick base-pair stacking free energies (ΔG)—are implemented directly from established molecular biology and bioinformatics literature.
