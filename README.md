@@ -3,9 +3,9 @@
 
 # `dnadec`: A Deterministic DNA-to-IR Prototype
 
-Look at a raw `.fasta` file and you see an unbroken wall of four letters: `A`, `T`, `C`, and `G`. Many established gene-prediction pipelines use statistical models to rank candidate features. `dnadec` explores an alternative deterministic sequence-rule approach—reducing a DNA strand to ordered spatial intervals and lifting sequence gates into an intermediate representation (IR) without trained weights or species databases.
+Look at a raw `.fasta` file and you see an unbroken wall of four letters: `A`, `T`, `C`, and `G`. Many established gene-prediction pipelines use statistical models to rank candidate features. `dnadec` explores an alternative deterministic sequence-rule approach—lifting sequence gates into an intermediate representation (IR) without trained weights or species databases.
 
-The compiler pass-through is a chain of physical and structural sequence gates: promoter evidence opens a transcriptional unit; an initiation signal admits a start codon; an in-frame stop defines a callback; a terminator closes the unit. Later passes consume only evidence that survived earlier gates. `dnadec` is an experimental biophysical static analyzer, not a validated whole-genome annotator.
+The default pipeline is a chain of sequence gates: promoter evidence opens a transcriptional unit; an initiation signal admits a start codon; an in-frame stop defines a callback; a terminator closes the unit. Optional [interval annotations](#ib-interval-annotations) describe the original sequence without changing callbacks. `dnadec` is an experimental static analyzer, not a validated whole-genome annotator.
 
 ```text
 raw .fasta (A, C, G, T)
@@ -25,6 +25,8 @@ raw .fasta (A, C, G, T)
 
 # I. Architecture and Primitives
 
+### I.A. Default sequence passes
+
 `dnadec` operates in pure Rust `std` with zero external dependencies. Genome-wide work is `O(N + K log K + M)`, where `N` is sequence length, `K` is the candidate ORF count, and `M` is the number of caller-supplied ORF spans; the fixed-size calibration and bounded local repeat scan add constant work per sequence position/ORF. Auxiliary sequence state is `O(N)`.
 
 - **Analytical Markov Null Calibration:** Pass 0 counts canonical bases and adjacent canonical dinucleotides in one `O(N)` pass, then row-normalizes the empirical `4×4` transition matrix. Each floor is an exact quantile of the per-position null under that chain, not a bound: the promoter floor comes from a dynamic program over the last five bases and the `-35` match count that tracks the best score over all spacers jointly; the RBS floor comes from a dynamic program over the twelve overlapping Shine–Dalgarno windows conditioned on a start codon; the terminator floor counts only the maximal member of each nested stem/loop chain and takes the `1%` lower tail of hairpin ΔG. Match-count floors are the smallest `v` with `P(max score ≤ v) ≥ 0.99`. No RNG, seeds, trained parameters, or organism database is used. IUPAC ambiguous bases are retained as non-canonical boundaries: transitions touching them and motif windows containing them are excluded. Inputs that are too short, have no valid transitions, have a degenerate transition matrix, or have an undefined tail are explicitly reported as `Uncalibrated ...`. Unit tests compare each analytical distribution against a `2M`–`3M` base sample drawn from the same chain.
@@ -33,6 +35,30 @@ raw .fasta (A, C, G, T)
 - **Unwrapped Circular Topology (`--circular`):** Circular plasmids and chromosomes are unrolled once (`seq + seq`), keeping all interval overlap math strictly linear across passes and deferring `% orig_len` until final `@span` emission.
 - **CSR Dependency Slicing & Scope Latches:** Pass 1 retains the existing inverted-repeat operator scan and adds direct repeats of `6..=10 bp` with `1..=15 bp` spacers in the `-120..+25 bp` promoter/5'-UTR window. A direct repeat is reported once per maximal exact match (it starts where the match cannot extend left and uses the longest unit up to `10 bp`), not once per length/spacer sub-window, and units that are periodic with period `≤ 3` or more than `80%` one base are skipped as low-complexity tracts. The emitted motif spans both repeat copies and the spacer. Identical adjacent hits compress into multiplicity terms (`*xN`) only when start coordinates are contiguous. Pass 2 emits unresolved candidates as `CANDIDATE_OPERATOR_SITES`, `CANDIDATE_CIS_EDGES`, and `!lock_N(...)` annotations (`regulator=unknown, effect=unknown`); repeat geometry does not assign a regulator or boolean sign.
 - **External ORFs and Library API:** `src/lib.rs` exposes `decompile_fasta(...)`, `OrfSpan`, `IrModule`, `CallbackScope`, `RegulatoryEdge`, and `CandidateOperatorSite`. `None` uses the existing automatic scanner; `Some(&[])` means an authoritative empty set. `--gff <path>` accepts GFF3 `CDS` records only, converting one-based inclusive coordinates once to zero-based half-open spans. FASTA IDs must match CDS sequence IDs.
+
+**Evidence in the IR.** Each `CALLBACK` has a `GATE_EVIDENCE` row. `promoter_base` is the first base of the selected promoter in transcription order, **not** a transcription start site. `terminator_last` is the final base of the tail window, not a measured transcript end. Both are zero-based reference positions, including on the reverse strand. The other fields record the chosen initiation mechanism, promoter and RBS match counts and terminator energy. `.` means unavailable. These annotations describe the scanner's evidence; they do not change the calls.
+
+**Optional scanner trace.** `--non-strict --emit ir --trace-gates` on a linear
+FASTA without `--gff` adds `START_TRACE <strand> <base> <exit> <length>` for
+every recognized start on both strands. The key is strand plus the zero-based
+first base in transcription order (`end - 1` on the reverse strand). A missing
+key is not a rejection. `NoPromoter`, `Terminator`, `PromoterOverlap`,
+`Initiation`, `NoStop` and `Short` identify the first observed exit.
+`Skipped` means the scanner advanced over the position without checking it.
+Candidates wait for overlap resolution before becoming `Conflict` or `Emitted`.
+Only `Short`, `Conflict` and `Emitted` have a measured span length in bases;
+`.` means unavailable. This costs one extra record per recognized start. It
+does not retry skipped positions, modify callbacks or establish biological cause.
+
+### I.B. Interval annotations
+
+```sh
+cargo run --release --features derivatives -- record.fasta --circular --pass derivatives --region-size 5000 --emit ir
+```
+
+- **Ordered intervals.** `--region-size` is 1 through 65535 bases (default 1024). IDs index zero-based, half-open spans within a record and partition. The final interval may be shorter. `REGION` gives three one-hot finite differences (mean L1 norm divided by `2^k`), boundary contrast (total variation from the preceding interval) and 16 directed transition counts in A,C,G,T row order. Differences and contrast are truncated to thousandths; `.` means unavailable. Windows belong to their last base and reset at ambiguity. A large contrast is a compositional change, not a regulatory boundary.
+- **Circular records.** Windows and contrast cross the reference cut. At each interval start `p`, compute `length * (G-C before p) - p * (G-C overall)`. Only unique, distinct minimum and maximum positions yield a `GC_SKEW_CANDIDATE`. They nominate origin and terminus, not measured landmarks. `arms` lists the two forward half-open region ranges modulo the interval count. Flat or tied profiles do not select an axis.
+- **Scope.** Without `--pass` nothing is added. Python and Verilog carry annotations as comments. The library offers [derive_fasta and derive_circular_fasta](src/passes.rs). Neither makes a regulatory call.
 
 # II. Case Study: Synthetic Toggle Fixture
 
@@ -62,6 +88,7 @@ IR_MODULE fixtures/toggle_switch.fasta {
   CANDIDATE_OPERATOR_SITE gene_0 motif=GATATATATATCGATATATATATCGATATATATA span=84..118 strand=+
   CALLBACK_SCOPE_0_LOOPS [LATCH]:
     CALLBACK gene_0 @span(182..884, '+')
+      GATE_EVIDENCE gene_0 promoter_base=122 initiation=RBS terminator_last=936 promoter_matches=12 rbs_matches=6 terminator_dg=-14.245305
     CANDIDATE_OPERATOR_SITES [ GATATATATATC*x3, GATATATATATCGATATATATA*x1, GATATATATATCGATATATATATCGATATATATA*x1 ]
     CANDIDATE_CIS_EDGES [ operator_site(GATATATATATC*x3) -> gene_0 [regulator=unknown, effect=unknown], operator_site(GATATATATATCGATATATATA*x1) -> gene_0 [regulator=unknown, effect=unknown], operator_site(GATATATATATCGATATATATATCGATATATATA*x1) -> gene_0 [regulator=unknown, effect=unknown] ]
     UNLINKED_OPERATOR_LOCKS [ !lock_0(GATATATATATC*x3), !lock_1(GATATATATATCGATATATATA*x1), !lock_2(GATATATATATCGATATATATATCGATATATATA*x1) ]
@@ -70,6 +97,7 @@ IR_MODULE fixtures/toggle_switch.fasta {
   CANDIDATE_OPERATOR_SITE gene_1 motif=GATATATATATC span=959..971 strand=+
   CALLBACK_SCOPE_1:
     CALLBACK gene_1 @span(1048..1750, '+')
+      GATE_EVIDENCE gene_1 promoter_base=988 initiation=RBS terminator_last=1802 promoter_matches=12 rbs_matches=6 terminator_dg=-14.245305
     CANDIDATE_OPERATOR_SITES [ GATATATATATC*x1 ]
     CANDIDATE_CIS_EDGES [ operator_site(GATATATATATC*x1) -> gene_1 [regulator=unknown, effect=unknown] ]
     UNLINKED_OPERATOR_LOCKS [ !lock_0(GATATATATATC*x1) ]
@@ -224,7 +252,7 @@ The public result is an `IrModule` containing `CallbackScope`s, unknown-sign `Re
 
 # V. Biological Boundaries and Known Limitations
 
-Because `dnadec` relies strictly on 1D sequence-intrinsic rules without external proteome context, clear physical boundaries define its current scope:
+The default decompiler relies on 1D sequence-intrinsic rules without external proteome context. The optional lattice experiment does not lift these limitations:
 
 - **Protein-Assisted & Non-Canonical Regulation:** Wild bacterial operons relying on external activator proteins (`CRP`, `AraC`) to rescue weak `-35` boxes, non-Shine–Dalgarno initiation, or **Rho helicase** termination without a hairpin cannot be resolved from 1D sequence geometry alone.
 - **Trans-Acting Repressor Identity:** Inverted and direct repeats are structural candidates only. Their sequence geometry cannot establish regulator identity, binding affinity, or activation/repression sign; outputs remain `regulator=unknown, effect=unknown`.

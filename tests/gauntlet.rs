@@ -57,6 +57,41 @@ fn run_dnadec(fasta: &TempFasta, extra_args: &[&str]) -> (bool, String, String) 
     )
 }
 
+#[cfg(feature = "derivatives")]
+#[test]
+fn circular_intervals_annotate_without_changing_callbacks() {
+    let fasta = TempFasta::new("ring", &format!("{}{}", "C".repeat(40), "G".repeat(50)));
+    let args = [
+        "--circular",
+        "--pass",
+        "derivatives",
+        "--region-size",
+        "10",
+        "--emit",
+        "ir",
+    ];
+    let first = run_dnadec(&fasta, &args);
+    assert!(first.0, "{}", first.2);
+    assert_eq!(first, run_dnadec(&fasta, &args));
+    assert!(first
+        .1
+        .contains("GC_SKEW_CANDIDATE origin_region=4 terminus_region=0 arms=4..0,0..4"));
+    assert_eq!(first.1.matches("REGION ").count(), 9);
+    let baseline = run_dnadec(&fasta, &["--circular", "--emit", "ir"]);
+    assert!(baseline.0);
+    let stripped: Vec<_> = first
+        .1
+        .lines()
+        .filter(|s| {
+            !["INTERVALS ", "REGION ", "GC_SKEW_CANDIDATE "]
+                .iter()
+                .any(|prefix| s.trim_start().starts_with(prefix))
+        })
+        .collect();
+    assert_eq!(stripped, baseline.1.lines().collect::<Vec<_>>());
+    assert!(!run_dnadec(&fasta, &["--pass", "spatial"]).0);
+}
+
 fn deterministic_noise(len: usize, gc_bias: bool, mut seed: u64) -> String {
     let alphabet: &[u8] = if gc_bias {
         b"GGGCCCGCCGCGCAT"
@@ -98,6 +133,65 @@ const RBS_SPACER: &str = "AGGAGGAAAAAAA";
 const TERM_HAIRPIN: &str = "GCGCGCGCGAAAGCGCGCGCTTTTTTTT";
 const OPERATOR: &str = "GATATATATATC";
 const OTHER_OPERATOR: &str = "CGCGCGCGCGCG";
+
+#[test]
+fn gate_trace_partitions_both_strands_and_does_not_change_calls() {
+    let seq = format!(
+        "CCCCCCCCCC{PROM_S70}AAAAAAA{RBS_SPACER}ATG{}ATG{}TAACCCCC{TERM_HAIRPIN}",
+        orf_body(50),
+        orf_body(50)
+    );
+    let fasta = TempFasta::new("trace", &seq);
+    let args = ["--non-strict", "--emit", "ir"];
+    let (ok, baseline, _) = run_dnadec(&fasta, &args);
+    assert!(ok);
+    let (ok, traced, err) = run_dnadec(&fasta, &["--non-strict", "--emit", "ir", "--trace-gates"]);
+    assert!(ok, "{err}");
+    let mut starts = std::collections::BTreeSet::new();
+    let mut other = Vec::new();
+    for line in traced.lines() {
+        if let Some(event) = line.trim().strip_prefix("START_TRACE ") {
+            let fields: Vec<_> = event.split_whitespace().collect();
+            assert!(starts.insert((fields[0], fields[1].parse::<usize>().unwrap())));
+            assert_ne!(fields[2], "Candidate");
+            if matches!(fields[2], "Emitted" | "Conflict" | "Short") {
+                assert!(fields[3].parse::<usize>().unwrap() > 0);
+            } else {
+                assert_eq!(fields[3], ".");
+            }
+        } else {
+            other.push(line);
+        }
+    }
+    assert_eq!(other, baseline.lines().collect::<Vec<_>>());
+    assert!(traced.contains(" Skipped "));
+    assert_eq!(
+        traced.matches(" Emitted ").count(),
+        baseline.matches("CALLBACK gene_").count()
+    );
+    for (strand, sequence) in [("+", seq.clone()), ("-", reverse_complement(&seq))] {
+        for (pos, window) in sequence.as_bytes().windows(3).enumerate() {
+            if matches!(window, b"ATG" | b"GTG" | b"TTG") {
+                let base = if strand == "+" {
+                    pos
+                } else {
+                    seq.len() - 1 - pos
+                };
+                assert!(starts.remove(&(strand, base)));
+            }
+        }
+    }
+    assert!(starts.is_empty());
+    assert!(!run_dnadec(&fasta, &["--trace-gates"]).0);
+    for args in [
+        &["--non-strict", "--trace-gates", "--emit", "ir", "--circular"][..],
+        &["--non-strict", "--trace-gates", "--emit", "ir", "--gff", "x"],
+        &["--trace-gates", "--emit", "ir"],
+    ] {
+        let (ok, _, err) = run_dnadec(&fasta, args);
+        assert!(!ok && err.contains("--trace-gates requires"), "{err}");
+    }
+}
 
 #[test]
 fn test_01_single_standard_gene() {
@@ -240,6 +334,17 @@ fn test_03_polycistronic_operon() {
         TERM_HAIRPIN
     );
     let fasta = TempFasta::new("polycistronic", &seq);
+    let (ok, ir, stderr) = run_dnadec(&fasta, &["--emit", "ir"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(ir.matches("promoter_base=4 initiation=RBS").count(), 2);
+    assert_eq!(ir.matches("GATE_EVIDENCE ").count(), 2);
+    let reverse = TempFasta::new("reverse_group", &reverse_complement(&seq));
+    let (ok, rev_ir, stderr) = run_dnadec(&reverse, &["--emit", "ir"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(rev_ir.matches(&format!("promoter_base={} ", seq.len() - 5)).count(), 2);
+    let last: usize = ir.split("terminator_last=").nth(1).unwrap()
+        .split_whitespace().next().unwrap().parse().unwrap();
+    assert_eq!(rev_ir.matches(&format!("terminator_last={} ", seq.len() - 1 - last)).count(), 2);
     let (ok, stdout, stderr) = run_dnadec(&fasta, &[]);
     assert!(ok, "stderr: {}", stderr);
     assert!(stdout.contains("scope_0: if (promoter_sigma70*x1, RBS*x1) { emit(gene_0); }"));

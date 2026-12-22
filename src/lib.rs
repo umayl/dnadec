@@ -3,6 +3,9 @@ use std::env;
 use std::fs;
 use std::process;
 
+#[cfg(feature = "derivatives")]
+pub mod passes;
+
 /// A zero-based, half-open coding interval on the input FASTA sequence.
 ///
 /// `strand` is `'+'` for the forward strand and `'-'` for the reverse strand.
@@ -135,10 +138,13 @@ enum UncertaintyMode {
 
 #[derive(Clone, Debug)]
 struct Config {
+    #[cfg(feature = "derivatives")]
+    passes: passes::Options,
     input_path: String,
     gff_path: Option<String>,
     circular: bool,
     non_strict: bool,
+    trace_gates: bool,
     emit: EmitTarget,
     uncertainty: UncertaintyMode,
 }
@@ -231,22 +237,41 @@ fn exit_err(msg: &str) -> ! {
 fn parse_args() -> Config {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("Usage: dnadec <input.fasta> [--gff <path>] [--circular] [--non-strict] [--uncertainty <report|error|omit>] [--emit <default|ir|python|verilog>]");
+        eprintln!("Usage: dnadec <input.fasta> [--gff <path>] [--circular] [--non-strict] [--uncertainty <report|error|omit>] [--emit <default|ir|python|verilog>] [--trace-gates]");
+        #[cfg(feature = "derivatives")]
+        eprintln!("Additional pass: --pass derivatives [--region-size <bp>]");
         process::exit(1);
     }
 
+    #[cfg(feature = "derivatives")]
+    let mut passes = passes::Options::default();
     let mut input_path = None;
     let mut gff_path = None;
     let mut circular = false;
     let mut non_strict = false;
+    let mut trace_gates = false;
     let mut emit = EmitTarget::Default;
     let mut uncertainty = UncertaintyMode::Report;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            #[cfg(feature = "derivatives")]
+            "--pass" | "--region-size" => {
+                let flag = &args[i];
+                i += 1;
+                let value = args
+                    .get(i)
+                    .unwrap_or_else(|| exit_err(&format!("{flag} requires a value")));
+                passes
+                    .set(flag, value)
+                    .unwrap_or_else(|error| exit_err(&error.0));
+            }
+            #[cfg(not(feature = "derivatives"))]
+            "--pass" => exit_err("rebuild with --features derivatives to use --pass"),
             "--circular" => circular = true,
             "--non-strict" => non_strict = true,
+            "--trace-gates" => trace_gates = true,
             "--gff" => {
                 i += 1;
                 let Some(path) = args.get(i) else {
@@ -288,12 +313,18 @@ fn parse_args() -> Config {
     let Some(input_path) = input_path else {
         exit_err("missing input .fasta file");
     };
+    if trace_gates && (emit != EmitTarget::Ir || !non_strict || circular || gff_path.is_some()) {
+        exit_err("--trace-gates requires --non-strict --emit ir on a linear FASTA without --gff");
+    }
 
     Config {
+        #[cfg(feature = "derivatives")]
+        passes,
         input_path,
         gff_path,
         circular,
         non_strict,
+        trace_gates,
         emit,
         uncertainty,
     }
@@ -1291,6 +1322,44 @@ fn promoter_noise_floor<'a>(label: &str, floors: &'a NoiseFloors) -> Option<usiz
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateExit {
+    NoPromoter,
+    Terminator,
+    PromoterOverlap,
+    Initiation,
+    NoStop,
+    Short,
+    Skipped,
+    Candidate,
+    Conflict,
+    Emitted,
+}
+
+struct StartEvent {
+    base: usize,
+    strand: char,
+    exit: GateExit,
+    length: Option<usize>,
+}
+
+impl GateExit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoPromoter => "NoPromoter",
+            Self::Terminator => "Terminator",
+            Self::PromoterOverlap => "PromoterOverlap",
+            Self::Initiation => "Initiation",
+            Self::NoStop => "NoStop",
+            Self::Short => "Short",
+            Self::Skipped => "Skipped",
+            Self::Candidate => unreachable!("pending candidate after conflict resolution"),
+            Self::Conflict => "Conflict",
+            Self::Emitted => "Emitted",
+        }
+    }
+}
+
 /// Pass 0: Scan one strand through calibrated motif, initiation, ORF, and terminator gates.
 fn scan_strand(
     seq: &[u8],
@@ -1302,8 +1371,25 @@ fn scan_strand(
     floors: &NoiseFloors,
     non_strict: bool,
     errors: &mut Vec<String>,
+    // A circular record is scanned twice end to end. Promoters in the second
+    // copy repeat the first and are only read up to the end of the copy.
+    ring: Option<usize>,
+    mut trace: Option<&mut Vec<StartEvent>>,
 ) -> Vec<CandidateGene> {
     let n = seq.len();
+    let tracing = trace.is_some();
+    let mut record = |pos: usize, exit, length| {
+        if let Some(events) = trace.as_deref_mut() {
+            if pos + 3 <= n && is_start_codon(&seq[pos..pos + 3]) {
+                events.push(StartEvent {
+                    base: if strand == '+' { pos } else { n - 1 - pos },
+                    strand,
+                    exit,
+                    length,
+                });
+            }
+        }
+    };
     let tail_counts = thymine_tail_counts(seq);
     let term_start_candidates = terminator_start_candidates(&tail_counts);
     let mut terminators: Vec<(usize, usize, f64)> = Vec::new();
@@ -1369,6 +1455,7 @@ fn scan_strand(
         let Some((prom_pos, prom_end10, prom_matches, prom_label, uncertain_promoter)) =
             active_prom.as_ref()
         else {
+            record(pos, GateExit::NoPromoter, None);
             pos += 1;
             continue;
         };
@@ -1376,6 +1463,7 @@ fn scan_strand(
         let next_term = terminators.get(term_idx).copied();
         if let Some((t_start, _, _)) = next_term {
             if pos >= t_start {
+                record(pos, GateExit::Terminator, None);
                 active_prom = None;
                 pos += 1;
                 continue;
@@ -1388,6 +1476,7 @@ fn scan_strand(
         }
 
         if *prom_end10 > pos {
+            record(pos, GateExit::PromoterOverlap, None);
             pos += 1;
             continue;
         }
@@ -1407,12 +1496,14 @@ fn scan_strand(
         } else if coupled_ok {
             "coupled"
         } else {
+            record(pos, GateExit::Initiation, None);
             pos += 1;
             continue;
         };
 
         let scan_limit = next_term.map_or(n, |(t_start, _, _)| t_start);
         let Some(stop_end) = find_stop_in_frame(seq, pos, scan_limit) else {
+            record(pos, GateExit::NoStop, None);
             pos += 1;
             continue;
         };
@@ -1424,6 +1515,7 @@ fn scan_strand(
             MIN_ORF_LEN
         };
         if orf_len < minimum_orf_len {
+            record(pos, GateExit::Short, Some(orf_len));
             pos += 1;
             continue;
         }
@@ -1431,7 +1523,11 @@ fn scan_strand(
         let promoter_overlaps_start = *prom_end10 > pos;
         let uncertain_rbs = init_mode == "RBS" && !rbs_supported;
         if next_term.is_none() && !non_strict {
-            if !*uncertain_promoter && !uncertain_rbs && !promoter_overlaps_start {
+            if !*uncertain_promoter
+                && !uncertain_rbs
+                && !promoter_overlaps_start
+                && ring.is_none_or(|len| *prom_pos < len)
+            {
                 errors.push(format!(
                     "Error: Unterminated transcript starting at @span: {}..{} (missing downstream terminator)",
                     prom_pos, strand
@@ -1476,7 +1572,14 @@ fn scan_strand(
             uncertainty_reasons,
             coupled_to: None,
         });
-        pos = stop_end.saturating_sub(4);
+        let next = stop_end.saturating_sub(4);
+        if tracing {
+            record(pos, GateExit::Candidate, Some(orf_len));
+            for skipped in pos + 1..next {
+                record(skipped, GateExit::Skipped, None);
+            }
+        }
+        pos = next;
     }
 
     candidates
@@ -1842,6 +1945,8 @@ fn emit_output(
     scopes: &[usize],
     latch_nodes: &HashSet<usize>,
     regulatory_edges: &[RegulatoryEdge],
+    trace: &[StartEvent],
+    #[cfg(feature = "derivatives")] passes: Option<&passes::PassIr>,
 ) {
     match cfg.emit {
         EmitTarget::Ir => println!("IR_MODULE {} {{", cfg.input_path),
@@ -1850,6 +1955,25 @@ fn emit_output(
         EmitTarget::Default => {}
     }
 
+    #[cfg(feature = "derivatives")]
+    if let Some(ir) = passes {
+        let prefix = match cfg.emit {
+            EmitTarget::Default => "",
+            EmitTarget::Ir => "  ",
+            EmitTarget::Python => "# ",
+            EmitTarget::Verilog => "// ",
+        };
+        ir.emit(prefix);
+    }
+    for event in trace {
+        let strand = event.strand;
+        let base = event.base;
+        let exit = event.exit.label();
+        match event.length {
+            Some(len) => println!("  START_TRACE {strand} {base} {exit} {len}"),
+            None => println!("  START_TRACE {strand} {base} {exit} ."),
+        }
+    }
     for edge in regulatory_edges {
         let annotation = format!(
             "REGULATORY_EDGE gene_{} {} gene_{} [motif={}*x{}; effect={}]",
@@ -2066,6 +2190,22 @@ fn emit_output(
                     "    CALLBACK gene_{} @span({}..{}, '{}'){}",
                     i, span_start, span_end, g.strand, warn
                 );
+                // Gate positions are strand-local, even after ORFs are lifted to the reference.
+                let reference_base = |pos: usize| {
+                    let p = pos % orig_len;
+                    if g.strand == '+' { p } else { orig_len - 1 - p }
+                };
+                let optional = |n: Option<usize>| n.map_or_else(|| ".".into(), |v| v.to_string());
+                let promoter = (g.prom_type != "external_unknown").then_some(g.prom_pos);
+                println!(
+                    "      GATE_EVIDENCE gene_{i} promoter_base={} initiation={} terminator_last={} promoter_matches={} rbs_matches={} terminator_dg={}",
+                    optional(promoter.map(reference_base)),
+                    g.init_mode,
+                    optional(g.terminator_end.map(|end| reference_base(end - 1))),
+                    optional(promoter.map(|_| g.promoter_matches)),
+                    optional(g.rbs_matches),
+                    g.terminator_dg.map_or_else(|| ".".into(), |v| v.to_string()),
+                );
                 if !candidate_sites.is_empty() {
                     println!(
                         "    CANDIDATE_OPERATOR_SITES [ {} ]",
@@ -2217,6 +2357,7 @@ fn report_calibration(floors: &NoiseFloors) {
 
 struct PipelineData {
     orig_len: usize,
+    trace: Vec<StartEvent>,
     sequence: Vec<u8>,
     genes: Vec<CandidateGene>,
     row_ptr: Vec<usize>,
@@ -2412,6 +2553,7 @@ fn analyze_sequence(
     let rev_planes = pack_base_planes(&rev_codes);
     let floors = calibrate_noise_floors(&work_seq);
     let mut errors = Vec::new();
+    let mut trace = Vec::new();
     let mut candidates = if let Some(spans) = orfs {
         scan_external_orfs(
             &work_seq,
@@ -2436,6 +2578,8 @@ fn analyze_sequence(
             &floors,
             cfg.non_strict,
             &mut errors,
+            cfg.circular.then_some(orig_len),
+            cfg.trace_gates.then_some(&mut trace),
         )
     };
     let mut reverse_candidates = if let Some(spans) = orfs {
@@ -2462,6 +2606,8 @@ fn analyze_sequence(
             &floors,
             cfg.non_strict,
             &mut errors,
+            cfg.circular.then_some(orig_len),
+            cfg.trace_gates.then_some(&mut trace),
         )
     };
     for gene in &mut reverse_candidates {
@@ -2478,12 +2624,29 @@ fn analyze_sequence(
         candidates.retain(|gene| !gene.uncertain_evidence);
     }
     let genes = resolve_conflicts(candidates, cfg.circular, orig_len);
+    if cfg.trace_gates {
+        // Candidates cannot be classified until overlapping calls on both strands settle.
+        let emitted: HashSet<_> = genes
+            .iter()
+            .map(|g| (g.strand, if g.strand == '+' { g.start } else { g.end - 1 }))
+            .collect();
+        for event in &mut trace {
+            if event.exit == GateExit::Candidate {
+                event.exit = if emitted.contains(&(event.strand, event.base)) {
+                    GateExit::Emitted
+                } else {
+                    GateExit::Conflict
+                };
+            }
+        }
+    }
     let (row_ptr, switches) =
         build_csr_switches(&work_seq, &rev_seq, &work_codes, &rev_codes, &genes);
     let regulatory_edges = resolve_shared_motif_edges(&genes, &row_ptr, &switches);
     let (scopes, latch_nodes) = layer_scopes_and_latches(genes.len(), &regulatory_edges);
     Ok(PipelineData {
         orig_len,
+        trace,
         sequence: work_seq,
         genes,
         row_ptr,
@@ -2561,10 +2724,13 @@ fn parse_fasta_text(fasta: &str) -> Result<(String, Vec<u8>), DecompileError> {
 pub fn decompile_fasta(fasta: &str, orfs: Option<&[OrfSpan]>) -> Result<IrModule, DecompileError> {
     let (name, sequence) = parse_fasta_text(fasta)?;
     let cfg = Config {
+        #[cfg(feature = "derivatives")]
+        passes: passes::Options::default(),
         input_path: name.clone(),
         gff_path: None,
         circular: false,
         non_strict: true,
+        trace_gates: false,
         emit: EmitTarget::Default,
         uncertainty: UncertaintyMode::Report,
     };
@@ -2648,6 +2814,11 @@ pub fn run_cli() {
     let (fasta_id, raw_seq) = read_fasta_record(&cfg.input_path).unwrap_or_else(|error| {
         exit_err(&format!("invalid FASTA '{}': {}", cfg.input_path, error))
     });
+    #[cfg(feature = "derivatives")]
+    let passes = cfg
+        .passes
+        .run(&fasta_id, &raw_seq, cfg.circular)
+        .unwrap_or_else(|error| exit_err(&error.0));
     let external_orfs = cfg.gff_path.as_ref().map(|path| {
         let content = fs::read_to_string(path).unwrap_or_else(|error| {
             exit_err(&format!("failed to read GFF3 '{}': {}", path, error))
@@ -2690,6 +2861,9 @@ pub fn run_cli() {
         &output.scopes,
         &output.latch_nodes,
         &output.regulatory_edges,
+        &output.trace,
+        #[cfg(feature = "derivatives")]
+        passes.as_ref(),
     );
 }
 
