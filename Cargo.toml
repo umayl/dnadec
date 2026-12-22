@@ -6,6 +6,3 @@ description = "Zero-dependency deterministic DNA-to-IR prototype"
 license = "MIT"
 keywords = ["bioinformatics", "compiler", "decompiler", "dna", "genomics"]
 categories = ["command-line-utilities", "science"]
-
-[features]
-derivatives = []

@@ -57,41 +57,6 @@ fn run_dnadec(fasta: &TempFasta, extra_args: &[&str]) -> (bool, String, String) 
     )
 }
 
-#[cfg(feature = "derivatives")]
-#[test]
-fn circular_intervals_annotate_without_changing_callbacks() {
-    let fasta = TempFasta::new("ring", &format!("{}{}", "C".repeat(40), "G".repeat(50)));
-    let args = [
-        "--circular",
-        "--pass",
-        "derivatives",
-        "--region-size",
-        "10",
-        "--emit",
-        "ir",
-    ];
-    let first = run_dnadec(&fasta, &args);
-    assert!(first.0, "{}", first.2);
-    assert_eq!(first, run_dnadec(&fasta, &args));
-    assert!(first
-        .1
-        .contains("GC_SKEW_CANDIDATE origin_region=4 terminus_region=0 arms=4..0,0..4"));
-    assert_eq!(first.1.matches("REGION ").count(), 9);
-    let baseline = run_dnadec(&fasta, &["--circular", "--emit", "ir"]);
-    assert!(baseline.0);
-    let stripped: Vec<_> = first
-        .1
-        .lines()
-        .filter(|s| {
-            !["INTERVALS ", "REGION ", "GC_SKEW_CANDIDATE "]
-                .iter()
-                .any(|prefix| s.trim_start().starts_with(prefix))
-        })
-        .collect();
-    assert_eq!(stripped, baseline.1.lines().collect::<Vec<_>>());
-    assert!(!run_dnadec(&fasta, &["--pass", "spatial"]).0);
-}
-
 fn deterministic_noise(len: usize, gc_bias: bool, mut seed: u64) -> String {
     let alphabet: &[u8] = if gc_bias {
         b"GGGCCCGCCGCGCAT"

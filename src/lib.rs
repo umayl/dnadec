@@ -3,9 +3,6 @@ use std::env;
 use std::fs;
 use std::process;
 
-#[cfg(feature = "derivatives")]
-pub mod passes;
-
 /// A zero-based, half-open coding interval on the input FASTA sequence.
 ///
 /// `strand` is `'+'` for the forward strand and `'-'` for the reverse strand.
@@ -138,8 +135,6 @@ enum UncertaintyMode {
 
 #[derive(Clone, Debug)]
 struct Config {
-    #[cfg(feature = "derivatives")]
-    passes: passes::Options,
     input_path: String,
     gff_path: Option<String>,
     circular: bool,
@@ -238,13 +233,9 @@ fn parse_args() -> Config {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!("Usage: dnadec <input.fasta> [--gff <path>] [--circular] [--non-strict] [--uncertainty <report|error|omit>] [--emit <default|ir|python|verilog>] [--trace-gates]");
-        #[cfg(feature = "derivatives")]
-        eprintln!("Additional pass: --pass derivatives [--region-size <bp>]");
         process::exit(1);
     }
 
-    #[cfg(feature = "derivatives")]
-    let mut passes = passes::Options::default();
     let mut input_path = None;
     let mut gff_path = None;
     let mut circular = false;
@@ -256,19 +247,6 @@ fn parse_args() -> Config {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            #[cfg(feature = "derivatives")]
-            "--pass" | "--region-size" => {
-                let flag = &args[i];
-                i += 1;
-                let value = args
-                    .get(i)
-                    .unwrap_or_else(|| exit_err(&format!("{flag} requires a value")));
-                passes
-                    .set(flag, value)
-                    .unwrap_or_else(|error| exit_err(&error.0));
-            }
-            #[cfg(not(feature = "derivatives"))]
-            "--pass" => exit_err("rebuild with --features derivatives to use --pass"),
             "--circular" => circular = true,
             "--non-strict" => non_strict = true,
             "--trace-gates" => trace_gates = true,
@@ -318,8 +296,6 @@ fn parse_args() -> Config {
     }
 
     Config {
-        #[cfg(feature = "derivatives")]
-        passes,
         input_path,
         gff_path,
         circular,
@@ -1946,7 +1922,6 @@ fn emit_output(
     latch_nodes: &HashSet<usize>,
     regulatory_edges: &[RegulatoryEdge],
     trace: &[StartEvent],
-    #[cfg(feature = "derivatives")] passes: Option<&passes::PassIr>,
 ) {
     match cfg.emit {
         EmitTarget::Ir => println!("IR_MODULE {} {{", cfg.input_path),
@@ -1955,16 +1930,6 @@ fn emit_output(
         EmitTarget::Default => {}
     }
 
-    #[cfg(feature = "derivatives")]
-    if let Some(ir) = passes {
-        let prefix = match cfg.emit {
-            EmitTarget::Default => "",
-            EmitTarget::Ir => "  ",
-            EmitTarget::Python => "# ",
-            EmitTarget::Verilog => "// ",
-        };
-        ir.emit(prefix);
-    }
     for event in trace {
         let strand = event.strand;
         let base = event.base;
@@ -2724,8 +2689,6 @@ fn parse_fasta_text(fasta: &str) -> Result<(String, Vec<u8>), DecompileError> {
 pub fn decompile_fasta(fasta: &str, orfs: Option<&[OrfSpan]>) -> Result<IrModule, DecompileError> {
     let (name, sequence) = parse_fasta_text(fasta)?;
     let cfg = Config {
-        #[cfg(feature = "derivatives")]
-        passes: passes::Options::default(),
         input_path: name.clone(),
         gff_path: None,
         circular: false,
@@ -2814,11 +2777,6 @@ pub fn run_cli() {
     let (fasta_id, raw_seq) = read_fasta_record(&cfg.input_path).unwrap_or_else(|error| {
         exit_err(&format!("invalid FASTA '{}': {}", cfg.input_path, error))
     });
-    #[cfg(feature = "derivatives")]
-    let passes = cfg
-        .passes
-        .run(&fasta_id, &raw_seq, cfg.circular)
-        .unwrap_or_else(|error| exit_err(&error.0));
     let external_orfs = cfg.gff_path.as_ref().map(|path| {
         let content = fs::read_to_string(path).unwrap_or_else(|error| {
             exit_err(&format!("failed to read GFF3 '{}': {}", path, error))
@@ -2862,8 +2820,6 @@ pub fn run_cli() {
         &output.latch_nodes,
         &output.regulatory_edges,
         &output.trace,
-        #[cfg(feature = "derivatives")]
-        passes.as_ref(),
     );
 }
 
